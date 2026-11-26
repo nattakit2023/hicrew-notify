@@ -44,6 +44,13 @@ ok "$($COMPOSE version --short 2>/dev/null || echo 'docker compose')"
 [ -f "$ENV_FILE" ] || die "ไม่พบ $ENV_FILE — คัดลอกจาก .env.prod.example ก่อน (cp .env.prod.example $ENV_FILE)"
 chmod 600 "$ENV_FILE" 2>/dev/null || true
 
+# docker-compose.yml ประกาศ `env_file: .env` (ส่งค่าลง container) จึงต้องมีไฟล์ .env เสมอ
+# ถ้าใช้ .env.prod ให้ทำ symlink เพื่อไม่ต้องดูแลสองไฟล์
+if [ ! -e .env ] && [ "$ENV_FILE" != ".env" ]; then
+  ln -sfn "$ENV_FILE" .env
+  ok "สร้าง symlink .env -> $ENV_FILE (compose ต้องใช้ชื่อ .env)"
+fi
+
 need() { grep -qE "^$1=.+" "$ENV_FILE" || die "$1 ยังว่างใน $ENV_FILE"; }
 need API_BASE_URL
 need LINE_CHANNEL_TOKEN

@@ -328,6 +328,10 @@ git clone -b dev git@github.com-hicrew-notify:nattakit2023/hicrew-notify.git /op
 
 > GitHub Actions: ไฟล์ `.github/workflows/ci.yml` จะรัน `--selftest` ให้อัตโนมัติทุก push (ไม่ต้องตั้ง secret ใด ๆ)
 
+> ⚠️ **compose ต้องมีไฟล์ `.env`** เพราะ `docker-compose.yml` ประกาศ `env_file: .env` (ใช้ส่งค่าลง container)
+> — `--env-file .env.prod` ใช้แค่แทนที่ค่าตัวแปรใน compose ไม่ได้ทำให้ `env_file` หายไป
+> ถ้าใช้ `.env.prod` ให้ทำ symlink ครั้งเดียว: `ln -sfn .env.prod .env` (`deploy.sh` ทำให้อัตโนมัติแล้ว)
+
 ### ครั้งแรก: บน server
 ```bash
 git clone -b dev https://github.com/nattakit2023/hicrew-notify.git /opt/quota-alert
