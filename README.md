@@ -395,6 +395,18 @@ docker compose --env-file .env.prod run --rm --entrypoint node quota-alert \
 ```
 > ถ้า `up -d` ก่อน seed token: รอบแรกจะล้มเหลว (heartbeat exit=1 -> unhealthy) จนกว่าจะ seed เสร็จ
 
+### ดู log / สถานะเร็ว ๆ
+
+```bash
+./status.sh                 # container + heartbeat + รอบถัดไป + log 15 บรรทัด
+tail -40 data/quota-alert.log
+cat data/heartbeat          # "<epoch> <exit code>"
+```
+
+> log ของสคริปต์อยู่ที่ **`data/quota-alert.log`** (bind mount จาก `/app/data`)
+> และจากรุ่นนี้จะ **ขึ้น stdout ด้วย** → `docker compose logs` เห็นเช่นกัน
+> (ถ้า container สร้างจาก image เก่า ให้ `./deploy.sh --no-pull` ใหม่ก่อน)
+
 ### 6) อัปเดต / rollback
 ```bash
 git pull && docker compose up -d --build             # อัปเดต
