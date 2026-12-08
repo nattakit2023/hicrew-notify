@@ -898,15 +898,26 @@ async function pushLine(text) {
 // State + lock
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * ตรวจว่า state ที่อ่านมา "ใช้ได้" ไหม
+ *
+ * เผลอเช็คแค่ `pins` (คีย์ของ state v1) มาก่อน ทำให้ state v2 (คีย์ `items`)
+ * ถูกมองว่า "ว่าง" ทุกรอบ -> prev = null -> แจ้งซ้ำทุกชั่วโมง
+ */
+function normalizeState(parsed) {
+  const empty = { version: 2, items: {} };
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+  if (!parsed.items && !parsed.pins) return empty; // ไม่มีข้อมูลรายการเลย = เริ่มใหม่
+  return parsed;
+}
+
 function loadState() {
   try {
     const raw = fs.readFileSync(cfg.statePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || !parsed.pins) return { version: 1, pins: {} };
-    return parsed;
+    return normalizeState(JSON.parse(raw));
   } catch (err) {
     if (err.code !== 'ENOENT') log('อ่าน state ไม่ได้ จะเริ่มใหม่:', err.message);
-    return { version: 1, pins: {} };
+    return { version: 2, items: {} };
   }
 }
 
@@ -1204,6 +1215,15 @@ function selftest() {
 
   const long = Array.from({ length: 400 }, (_, i) => `🟠 near-${i} · 7.50/10.00 GB (75.0%)`).join('\n');
   assert.ok(chunkMessage(long).length > 1, 'ข้อความยาวต้องถูกแบ่ง');
+
+  // ── 10.5 state ที่อ่านกลับมาต้องไม่ถูกทิ้ง (บั๊กเดิม: เช็คแค่ `pins`) ──
+  const v2state = { version: 2, month: monthKey(), items: { M1: { level: 'near' } }, msg: { month: monthKey(), sent: 3 } };
+  assert.deepStrictEqual(normalizeState(v2state), v2state, 'state v2 ต้องถูกใช้ต่อ ไม่ใช่ทิ้ง');
+  assert.strictEqual(normalizeState(v2state).items.M1.level, 'near');
+  assert.deepStrictEqual(normalizeState({ version: 1, pins: { P: 1 } }), { version: 1, pins: { P: 1 } }, 'state v1 ต้องอ่านได้');
+  assert.deepStrictEqual(normalizeState({ version: 2, items: {} }).items, {}, 'state ว่างต้องคืน empty');
+  assert.deepStrictEqual(normalizeState(null).items, {}, 'null ต้องไม่พัง');
+  assert.deepStrictEqual(normalizeState([]).items, {}, 'array ต้องไม่พัง');
 
   // ── 11. monthKey ──
   assert.ok(/^\d{4}-\d{2}$/.test(monthKey()), 'monthKey ต้องเป็น YYYY-MM');
