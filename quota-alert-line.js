@@ -2,15 +2,22 @@
 /**
  * quota-alert-line.js
  * ---------------------------------------------------------------------------
- * แจ้งเตือนโควตาข้อมูลของ PIN ทาง LINE — รันทุก 1 ชั่วโมงด้วย cron
+ * แจ้งเตือนโควตาข้อมูลทาง LINE — รันทุก 1 ชั่วโมงด้วย cron
  *
  * หลักการ
  *   1. เรียก report `quota_alert.pins` ผ่าน admin API (report engine)
- *      -> SQL กรอง revoked/หมดอายุออกให้แล้ว, คืน PIN + quota + used
- *   2. คิดระดับของแต่ละ PIN ฝั่งนี้: ok (<70%) -> near (>=70%) -> full (>=100%)
- *   3. แจ้งเฉพาะเมื่อ "ระดับสูงขึ้น" — 1 PIN ได้ 1 ครั้งต่อระดับ
- *      (ซื้อแพ็กใหม่/ยอดรีเซ็ต -> ระดับลดลง = รีเซ็ตเงียบ ๆ ไม่แจ้ง)
- *   4. ส่งรวมเป็นข้อความเดียวต่อรอบ (ไม่ส่งเลยถ้าไม่มีใครข้ามระดับ)
+ *      -> SQL กรอง revoked/หมดอายุให้แล้ว, คืน pin_code + quota + used
+ *      -> แยกว่าแถวไหนเป็น MAC / PIN ปกติ ด้วย regex ฝั่งนี้:
+ *           MAC -> 'MAC:' + hex 12 ตัว (companion channel ของ mac_credentials)
+ *           PIN -> {Prefix 1-4}-{4-10}  (SUBJECT=mac = ค่าเริ่มต้น / pin = เฉพาะ PIN)
+ *   2. คิด "เกณฑ์แจ้งเตือนถัดไป" เป็นจำนวน bytes (ไม่ใช่แค่ระดับ):
+ *        รอบแรก      = NEAR_PCT% ของโควตา          เช่น 70% ของ 10 GB = 7 GB
+ *        หลังเติม     = used + NEAR_PCT% ของส่วนต่าง  เช่น 7 + 70%×(15-7) = 12.6 GB
+ *        หลังเตือน 🟠 = เต็ม (used >= quota)
+ *   3. แจ้งเมื่อยอดข้ามเกณฑ์ที่ยังไม่เคยแจ้ง — ไม่แจ้งซ้ำในรอบเดิม
+ *      เติมโควตา = เริ่มรอบใหม่ (แนบ ♻️) · ยอดรีเซ็ต = เริ่มรอบใหม่
+ *      ขึ้นเดือนใหม่ = ล้างเกณฑ์ + ตัวนับข้อความทั้งหมด
+ *   4. ส่งรวมเป็นข้อความเดียวต่อรอบ + นับจำนวนข้อความที่ใช้ในเดือน (LINE quota)
  *
  * การยืนยันตัวตน (เลือกด้วย env AUTH)
  *   AUTH=logto  LOGTO_ENDPOINT + LOGTO_CLIENT_ID + LOGTO_CLIENT_SECRET
@@ -83,9 +90,25 @@ function num(value, fallback) {
 
 const cfg = {
   apiBase: (env.API_BASE_URL || '').replace(/\/+$/, ''),
+  // mac = แจ้งเตือนเฉพาะรหัสที่ขึ้นต้น MAC: (ค่าเริ่มต้น) | pin = เฉพาะรหัส PIN ปกติ
+  // ทั้งสองโหมดใช้ report เดียวกัน (quota_alert.pins) แล้วกรองด้วย pattern
+  subject: (env.SUBJECT || 'mac').toLowerCase() === 'pin' ? 'pin' : 'mac',
   reportName: env.REPORT_NAME || 'quota_alert.pins',
+  patterns: {
+    // MAC credential = companion channel ใน pin_codes: 'MAC:' + hex 12 ตัว (ไม่มี ':') — ตรงกับ
+    // domain::mac::reserved_channel (is_reserved_mac_channel)
+    mac: new RegExp(env.MAC_PATTERN || '^MAC:[0-9A-F]{12}$', 'i'),
+    // PIN ปกติ = {Prefix 1-4 ตัว}-{4-10 ตัว} เช่น PIN-000123, A-1234
+    pin: new RegExp(env.PIN_PATTERN || '^[A-Za-z0-9]{1,4}-[A-Za-z0-9]{4,10}$'),
+  },
   pageSize: Math.min(Math.max(num(env.PAGE_SIZE, 500), 1), 500), // engine จำกัด 500
   nearPct: num(env.NEAR_PCT, 70),
+  // นับ/จำกัดจำนวนข้อความ LINE ต่อเดือน (free plan มีเพดาน)
+  msg: {
+    maxPerMonth: Math.max(num(env.MAX_MSG_PER_MONTH, 0), 0), // 0 = ไม่จำกัด
+    showCount: ['1', 'true', 'yes'].includes((env.SHOW_MSG_COUNT || '0').toLowerCase()),
+    quotaApi: (env.LINE_QUOTA_API || 'https://api.line.me/v2/bot/message').replace(/\/+$/, ''),
+  },
   // แจ้งเมื่อ "โควตาถูกเติม/เปลี่ยน" แม้ระดับใหม่จะต่ำกว่าเกณฑ์ (เปิดเป็นค่าเริ่มต้น)
   // ปิดด้วย NOTIFY_QUOTA_CHANGE=0 (เช่น ช่วงต่ออายุรายเดือนที่เปลี่ยนโควตาทุก PIN)
   notifyQuotaChange: !['0', 'false', 'no'].includes((env.NOTIFY_QUOTA_CHANGE || '1').toLowerCase()),
@@ -461,8 +484,20 @@ async function fetchViaDatabase() {
 // ระดับ + การตัดสินใจแจ้ง
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** เดือนปัจจุบันตาม DISPLAY_TZ (Asia/Bangkok) — ใช้เป็นกุญแจรีเซ็ตรายเดือน */
+const MONTH_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: cfg.displayTz,
+  year: 'numeric',
+  month: '2-digit',
+});
+
+function monthKey(date = new Date()) {
+  // en-CA ให้รูปแบบ YYYY-MM-DD
+  return MONTH_FMT.format(date).slice(0, 7);
+}
+
 /**
- * ระดับของ PIN หนึ่งแถว
+ * ระดับของแถวหนึ่ง (ใช้แสดงผล 🔴/🟠 + จัดกลุ่ม)
  * - เทียบด้วยจำนวนเต็ม (used*100 >= quota*70) เพื่อไม่ให้ทศนิยมทำเกณฑ์เพี้ยน
  * - คืน null เมื่อ quota_bytes <= 0 (คิด % ไม่ได้)
  */
@@ -476,51 +511,168 @@ function levelOf(row, nearPct = cfg.nearPct) {
 }
 
 /**
+ * แยกรหัสหนึ่งตัวว่าเป็น MAC หรือ PIN ปกติ
+ *   MAC  -> 'MAC:' + hex 12 ตัว (companion channel ของ mac_credentials)
+ *   pin  -> {Prefix 1-4}-{4-10}  เช่น PIN-000123
+ *   other-> รูปแบบอื่น (ไม่ถูกนับในโหมดไหน เว้นแต่จะแก้ pattern)
+ */
+function classify(code) {
+  const value = String(code || '').trim();
+  if (cfg.patterns.mac.test(value)) return 'mac';
+  if (cfg.patterns.pin.test(value)) return 'pin';
+  return 'other';
+}
+
+/** แถวนี้อยู่ในโหมดที่กำลังแจ้งเตือนหรือไม่ */
+function matchesSubject(row) {
+  return classify(row.pin_code) === cfg.subject;
+}
+
+/**
+ * ชื่อที่แสดงในข้อความ LINE
+ *   โหมด mac: ตัด 'MAC:' แล้วใส่ ':' คั่นทุก 2 ตัว -> AA:BB:CC:DD:EE:FF (อ่านง่าย)
+ *   โหมด pin: ใช้รหัสเต็มตามเดิม
+ */
+function labelOf(row) {
+  const code = String(row.pin_code ?? '');
+  if (cfg.subject !== 'mac') return code;
+  const hex = code.replace(/^MAC:/i, '').toUpperCase();
+  if (!/^[0-9A-F]{12}$/.test(hex)) return code;
+  return hex.match(/.{2}/g).join(':');
+}
+
+/** กุญแจใน state: ใช้รหัสจริงใน DB (ตัวพิมพ์ใหญ่) — ไม่ขึ้นกับรูปแบบที่แสดง */
+function keyOf(row) {
+  return String(row.pin_code ?? '').trim().toUpperCase();
+}
+
+/**
+ * เกณฑ์แจ้งเตือน "รอบแรก" ของโควตาหนึ่งก้อน = nearPct% ของโควตาทั้งก้อน
+ * เช่น 10 GB -> 7 GB (nearPct = 70)
+ */
+function initialMilestone(row, nearPct = cfg.nearPct) {
+  const quota = Number(row.quota_bytes || 0);
+  return Math.floor((Number(nearPct) / 100) * quota);
+}
+
+/**
+ * เกณฑ์แจ้งเตือน "หลังเติมโควตา" = ยอดที่ใช้อยู่ + nearPct% ของส่วนที่เหลือ
+ *
+ * ตัวอย่าง (ตรงกับที่ผู้ใช้กำหนด):
+ *   ก่อนเติม  used 7 / quota 10  -> เตือนรอบที่ 1 ที่ 7 GB
+ *   เติม +5   -> quota 15, used 7 -> เกณฑ์ใหม่ = 7 + 70% ของ (15-7) = 7 + 5.6 = 12.6 GB
+ *   เตือนรอบที่ 2 ที่ 12.6/15 GB (84%)
+ */
+function postTopupMilestone(row, nearPct = cfg.nearPct) {
+  const quota = Number(row.quota_bytes || 0);
+  const used = Number(row.used_bytes || 0);
+  const remaining = Math.max(quota - used, 0);
+  return Math.floor(used + (Number(nearPct) / 100) * remaining);
+}
+
+/**
  * เทียบกับ state เดิม -> รายการที่ต้องแจ้ง + state ใหม่
  *
- * กติกา:
- *  - ระดับสูงขึ้น (ok→near, near→full)                 -> แจ้ง
- *  - ระดับเท่าเดิม                                     -> เงียบ
- *  - **quota เปลี่ยน (เติม/ลด) -> เริ่มรอบใหม่**        -> แจ้งตามระดับใหม่ (near/full)
- *  - ระดับลดลงอย่างเดียว (ใช้ยอดรีเซ็ต)                -> เงียบ
- *  - PIN หายจากรายการ                                  -> ลบออกจาก state
+ * กติกา (state v2 — เก็บ "เกณฑ์ถัดไป" ไม่ใช่แค่ระดับ):
+ *  - ยอดยังไม่ถึงเกณฑ์                      -> เงียบ
+ *  - ยอด >= เกณฑ์ (และยังไม่เคยเตือน)        -> แจ้ง 🟠 + เลื่อนเกณฑ์ถัดไปเป็น "เต็ม"
+ *  - ยอด >= โควตา (และยังไม่เคยเตือนเต็ม)     -> แจ้ง 🔴
+ *  - โควตาเพิ่ม (เติม)                      -> เริ่มรอบใหม่: เกณฑ์ = used + nearPct% ของส่วนต่าง
+ *  - โควตาลด / ยอดรีเซ็ต                    -> เริ่มรอบใหม่ด้วยเกณฑ์ nearPct% ของโควตา
+ *  - ขึ้นเดือนใหม่ (month เปลี่ยน)            -> ล้าง state ทั้งหมด (รวมตัวนับข้อความ)
  *
- * ต้องเก็บ `quota_bytes` ใน state ด้วย ไม่งั้นแยก "เติมโควตา" ออกจาก "ระดับลด" ไม่ได้
+ * ต้องเก็บ `quota_bytes` + `used_bytes` ใน state ด้วย ไม่งั้นแยก "เติมโควตา"
+ * ออกจาก "ยอดรีเซ็ต" ไม่ได้
  */
 function plan(rows, prevState, nearPct = cfg.nearPct) {
-  const prevPins = (prevState && prevState.pins) || {};
-  const next = { version: 1, updated_at: new Date().toISOString(), pins: {} };
+  const month = monthKey();
+  const sameMonth = Boolean(prevState) && prevState.month === month;
+  // รองรับ state v1 (ไม่มี month/items): ใช้ `pins` เดิมต่อ ถ้าเป็นเดือนเดียวกัน
+  const legacyItems = prevState && !prevState.month && prevState.pins ? prevState.pins : null;
+  const prevItems = (sameMonth && (prevState.items || prevState.pins)) || legacyItems || {};
+
+  const next = {
+    version: 2,
+    month,
+    updated_at: new Date().toISOString(),
+    items: {},
+    msg: sameMonth && prevState.msg ? { ...prevState.msg } : { month, sent: 0 },
+  };
   const transitions = [];
   const quotaChanges = [];
 
   for (const row of rows) {
-    const pin = String(row.pin_code ?? '');
-    if (!pin) continue;
+    const key = keyOf(row);
+    if (!key) continue;
 
     const level = levelOf(row, nearPct);
     if (!level) continue; // ไม่มีโควตา คิด % ไม่ได้ -> ข้าม
 
-    const prev = prevPins[pin] || null;
-    const prevLevel = (prev && prev.level) || 'ok';
     const quota = Number(row.quota_bytes || 0);
+    const used = Number(row.used_bytes || 0);
+    const prev = prevItems[key] || null;
+
     const prevQuota = prev && prev.quota_bytes != null ? Number(prev.quota_bytes) : null;
-
-    // เติม/เปลี่ยนโควตา = เริ่มรอบใหม่ (เทียบจาก ok) — state เก่าที่ไม่มี quota_bytes ถือว่าไม่เปลี่ยน
+    const prevUsed = prev && prev.used_bytes != null ? Number(prev.used_bytes) : null;
     const quotaChanged = prevQuota !== null && prevQuota !== quota;
-    const base = quotaChanged ? 'ok' : prevLevel;
+    const usageReset = prevUsed !== null && used < prevUsed * 0.9; // ยอดลดเกิน 10% = เริ่มรอบใหม่
 
-    next.pins[pin] = { level, quota_bytes: quota, at: new Date().toISOString() };
+    let firedWarn = prev ? Boolean(prev.fired_warn) : false;
+    let firedFull = prev ? Boolean(prev.fired_full) : false;
+    let milestone;
 
-    if (quotaChanged) {
-      quotaChanges.push({ row, level, prevQuota, quota });
+    if (!prev || quotaChanged || usageReset) {
+      // เริ่มรอบใหม่ทั้งหมด
+      firedWarn = false;
+      firedFull = false;
+      milestone = quotaChanged && quota > prevQuota
+        ? postTopupMilestone(row, nearPct) // เติม -> เกณฑ์จากส่วนที่เหลือ
+        : initialMilestone(row, nearPct);  // รอบแรก/รีเซ็ต -> nearPct% ของโควตา
+    } else {
+      milestone = prev.milestone_bytes != null
+        ? Number(prev.milestone_bytes)
+        : initialMilestone(row, nearPct);
     }
 
-    if (RANK[level] > RANK[base]) {
+    let level2 = null;
+    if (used >= quota && !firedFull) {
+      firedFull = true;
+      firedWarn = true;
+      level2 = 'full';
+    } else if (used >= milestone && !firedWarn) {
+      firedWarn = true;
+      level2 = 'near';
+    }
+
+    const triggeredAt = level2 ? milestone : null;
+    if (level2) {
+      // หลังเตือนแล้ว เกณฑ์ถัดไปคือ "เต็ม" (โควตาก้อนนี้)
+      milestone = quota;
+    }
+
+    next.items[key] = {
+      label: labelOf(row),
+      level,
+      quota_bytes: quota,
+      used_bytes: used,
+      milestone_bytes: milestone,
+      fired_warn: firedWarn,
+      fired_full: firedFull,
+      at: new Date().toISOString(),
+    };
+
+    if (quotaChanged) {
+      quotaChanges.push({ row, level, prevQuota, quota, milestone });
+    }
+
+    if (level2) {
       transitions.push({
         row,
-        level,
-        before: base,
-        reason: quotaChanged ? 'quota_changed' : 'level_up',
+        level: level2,
+        before: (prev && prev.level) || 'ok',
+        reason: quotaChanged ? 'quota_changed' : usageReset || !prev ? 'new_cycle' : 'level_up',
+        milestone: triggeredAt,          // เกณฑ์ที่ทำให้แจ้งรอบนี้
+        next_milestone: milestone,        // เกณฑ์ถัดไป (ปกติ = เต็ม)
       });
     }
   }
@@ -557,12 +709,12 @@ function lineFor(entry) {
   const p = pct(row);
   const pctText = p === null ? '-' : `${p.toFixed(1)}%`;
   const remark = remarkOf(row);
-  const parts = [String(row.pin_code), remark, `${gb(row.used_bytes)}/${gb(row.quota_bytes)} GB (${pctText})`]
+  const parts = [labelOf(row), remark, `${gb(row.used_bytes)}/${gb(row.quota_bytes)} GB (${pctText})`]
     .filter(Boolean);
   return `  ${icon} ${parts.join(' · ')}`;
 }
 
-function buildMessage(transitions, now = new Date(), quotaChanges = []) {
+function buildMessage(transitions, now = new Date(), quotaChanges = [], msgInfo = null) {
   const showChanges = cfg.notifyQuotaChange && quotaChanges.length > 0;
   if (transitions.length === 0 && !showChanges) return null;
 
@@ -586,9 +738,9 @@ function buildMessage(transitions, now = new Date(), quotaChanges = []) {
   let nearCount = 0;
 
   for (const group of ordered) {
-    // ภายในเรือ: 🔴 ก่อน 🟠 แล้วเรียงตามรหัส PIN
+    // ภายในเรือ: 🔴 ก่อน 🟠 แล้วเรียงตามชื่อ/รหัส
     group.items.sort(
-      (a, b) => RANK[b.level] - RANK[a.level] || String(a.row.pin_code).localeCompare(String(b.row.pin_code)),
+      (a, b) => RANK[b.level] - RANK[a.level] || labelOf(a.row).localeCompare(labelOf(b.row)),
     );
 
     const vesselFull = group.items.filter((t) => t.level === 'full').length;
@@ -609,12 +761,17 @@ function buildMessage(transitions, now = new Date(), quotaChanges = []) {
     lines.push('', `♻️ ปรับโควตา ${quotaChanges.length} รายการ`);
     for (const c of quotaChanges) {
       const remark = remarkOf(c.row);
-      const head = [String(c.row.pin_code), remark].filter(Boolean).join(' · ');
+      const head = [labelOf(c.row), remark].filter(Boolean).join(' · ');
       lines.push(
         `  • ${head} · ${gb(c.prevQuota)} → ${gb(c.quota)} GB` +
           (c.level === 'ok' ? '' : ` (ตอนนี้ ${pct(c.row) === null ? '-' : pct(c.row).toFixed(1) + '%'})`),
       );
     }
+  }
+
+  if (msgInfo && cfg.msg.showCount) {
+    const limit = msgInfo.max > 0 ? `/${msgInfo.max}` : '';
+    lines.push('', `📨 เดือนนี้ส่งแล้ว ${msgInfo.sent}${limit} ข้อความ`);
   }
 
   return lines.join('\n').trimEnd();
@@ -642,10 +799,29 @@ function chunkMessage(text, limit = 4500) {
 // LINE
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * ถาม LINE ว่าเดือนนี้ใช้โควตาข้อความไปเท่าไร
+ *   GET /v2/bot/message/quota             -> { type: 'limited'|'none', value }
+ *   GET /v2/bot/message/quota/consumption -> { totalUsage }
+ * คืน { limit, used, remaining } — limit = null แปลว่าแผนไม่จำกัด
+ * (เรียกได้เฉพาะเมื่อมี LINE_CHANNEL_TOKEN)
+ */
+async function lineQuota() {
+  if (!cfg.line.token) throw new Error('ต้องมี LINE_CHANNEL_TOKEN ก่อนจึงจะอ่านโควตาข้อความได้');
+  const headers = { authorization: `Bearer ${cfg.line.token}` };
+  const [quota, consumption] = await Promise.all([
+    fetchJson(`${cfg.msg.quotaApi}/quota`, { headers }),
+    fetchJson(`${cfg.msg.quotaApi}/quota/consumption`, { headers }),
+  ]);
+  const limit = quota && quota.type === 'limited' ? Number(quota.value) : null;
+  const used = Number((consumption && consumption.totalUsage) || 0);
+  return { limit, used, remaining: limit === null ? null : Math.max(limit - used, 0) };
+}
+
 async function pushLine(text) {
   if (cfg.dryRun) {
     log('[dry-run] ข้อความที่จะส่ง:\n' + text);
-    return;
+    return 0;
   }
   if (!cfg.line.token || !cfg.line.groupId) {
     const missing = [!cfg.line.token && 'LINE_CHANNEL_TOKEN', !cfg.line.groupId && 'LINE_GROUP_ID']
@@ -669,6 +845,7 @@ async function pushLine(text) {
     body: JSON.stringify({ to: cfg.line.groupId, messages }),
   });
   log(`ส่ง LINE สำเร็จ (${messages.length} ข้อความ)`);
+  return messages.length;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -742,10 +919,25 @@ async function main() {
   }
 
   try {
-    const rows = await fetchRows();
-    log(`ดึงข้อมูลได้ ${rows.length} PIN`);
-
+    const month = monthKey();
     const prev = loadState();
+    const monthRolled = Boolean(prev.month) && prev.month !== month;
+    if (monthRolled) {
+      log(`ขึ้นเดือนใหม่ ${month} — ล้างเกณฑ์แจ้งเตือนและตัวนับข้อความของเดือนก่อน`);
+    }
+
+    const all = await fetchRows();
+    const rows = all.filter(matchesSubject);
+    const counts = all.reduce((acc, row) => {
+      const kind = classify(row.pin_code);
+      acc[kind] = (acc[kind] || 0) + 1;
+      return acc;
+    }, {});
+    log(
+      `ดึงข้อมูลได้ ${all.length} แถว — ใช้โหมด ${cfg.subject} ${rows.length} แถว ` +
+        `(MAC ${counts.mac || 0}, PIN ${counts.pin || 0}, รูปแบบอื่น ${counts.other || 0})`,
+    );
+
     const { transitions, quotaChanges, next } = plan(rows, prev);
     const byQuota = transitions.filter((t) => t.reason === 'quota_changed').length;
     log(
@@ -757,13 +949,56 @@ async function main() {
 
     if (quotaChanges.length) {
       log(`ตรวจพบการเปลี่ยนโควตา ${quotaChanges.length} รายการ${cfg.notifyQuotaChange ? ' (จะแจ้ง)' : ' (ไม่แจ้ง — เปิดด้วย NOTIFY_QUOTA_CHANGE=1)'}`);
+      for (const c of quotaChanges) {
+        log(
+          `  ♻️ ${String(c.row.mac_address || c.row.pin_code)} · ${gb(c.prevQuota)} → ${gb(c.quota)} GB` +
+            ` · เกณฑ์เตือนถัดไป ${gb(c.milestone)} GB`,
+        );
+      }
     }
 
-    const message = buildMessage(transitions, new Date(), quotaChanges);
+    const msgSent = Number((next.msg && next.msg.sent) || 0);
+    const maxMsg = cfg.msg.maxPerMonth;
+
+    // เพดานที่เราตั้งเอง (กันใช้เกินแผน LINE)
+    if (maxMsg > 0 && msgSent >= maxMsg) {
+      log(`⛔ ถึงเพดานข้อความรายเดือนที่ตั้งไว้แล้ว (${msgSent}/${maxMsg}) — ข้ามการส่งรอบนี้`);
+      if (!cfg.dryRun) saveState(next);
+      return 0;
+    }
+
+    // เพดานจริงจาก LINE (best-effort: อ่านไม่ได้ก็ไม่ทำให้รอบนี้ล้ม)
+    let official = null;
+    if (!cfg.dryRun && cfg.line.token) {
+      try {
+        official = await lineQuota();
+        log(
+          `📨 LINE quota เดือนนี้: ใช้ไป ${official.used}` +
+            `${official.limit === null ? ' (ไม่จำกัด)' : `/${official.limit}`}` +
+            `${official.remaining === null ? '' : ` · เหลือ ${official.remaining}`}`,
+        );
+        if (official.remaining !== null && official.remaining <= 0) {
+          log('⛔ LINE แจ้งว่าโควตาข้อความเดือนนี้หมดแล้ว — ข้ามการส่งรอบนี้');
+          if (!cfg.dryRun) saveState(next);
+          return 0;
+        }
+      } catch (err) {
+        debug(`อ่านโควตา LINE ไม่ได้: ${err.message}`);
+      }
+    }
+
+    const message = buildMessage(transitions, new Date(), quotaChanges, { sent: msgSent, max: maxMsg });
     if (message) {
-      await pushLine(message);
+      const sent = await pushLine(message);
+      next.msg = {
+        month,
+        sent: msgSent + Number(sent || 0),
+        line_used: official ? official.used : (next.msg && next.msg.line_used != null ? next.msg.line_used : null),
+        updated_at: new Date().toISOString(),
+      };
+      log(`📨 สะสมเดือนนี้ ${next.msg.sent}${maxMsg > 0 ? `/${maxMsg}` : ''} ข้อความ`);
     } else {
-      log('ไม่มีใครข้ามระดับ — ไม่ส่งข้อความ');
+      log('ไม่มีใครข้ามเกณฑ์ — ไม่ส่งข้อความ');
     }
 
     if (!cfg.dryRun) saveState(next);
@@ -774,111 +1009,183 @@ async function main() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// โควตาข้อความ LINE: node quota-alert-line.js --quota
+//   ถาม LINE ว่าเดือนนี้ส่งไปแล้วกี่ข้อความ เหลือเท่าไร (เทียบกับตัวนับของบอท)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function showQuota() {
+  const month = monthKey();
+  const state = loadState();
+  const sameMonth = state.month === month;
+  const local = sameMonth ? Number((state.msg && state.msg.sent) || 0) : 0;
+  const info = await lineQuota();
+
+  console.log('── โควตาข้อความ LINE ─────────────────────');
+  console.log(`เดือน (${cfg.displayTz}) : ${month}${sameMonth ? '' : '  (state ยังไม่รีเซ็ต — ตัวนับในบอทเป็น 0)'}`);
+  console.log(`เพดานของแผน        : ${info.limit === null ? 'ไม่จำกัด' : `${info.limit} ข้อความ/เดือน`}`);
+  console.log(`LINE แจ้งว่าใช้ไป    : ${info.used}`);
+  console.log(`เหลือ               : ${info.remaining === null ? 'ไม่จำกัด' : info.remaining}`);
+  console.log(`บอทนับเอง (เดือนนี้) : ${local}${cfg.msg.maxPerMonth > 0 ? `/${cfg.msg.maxPerMonth}` : ''}`);
+  if (info.remaining !== null && local > 0 && Math.abs(info.used - local) > 0) {
+    console.log(
+      `ℹ️  ตัวเลขต่างกัน ${Math.abs(info.used - local)} ข้อความ — ปกติเกิดจากข้อความที่ส่งจากเครื่อง/ระบบอื่น ` +
+        'หรือบอทส่งหลาย chunk ต่อครั้ง',
+    );
+  }
+  return 0;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Self-test (ไม่ต้องมี credential): node quota-alert-line.js --selftest
 // ─────────────────────────────────────────────────────────────────────────────
 
 function selftest() {
-  const mk = (pin, quotaBytes, usedBytes, vessel = null) => ({
-    pin_code: pin,
-    quota_bytes: quotaBytes,
-    used_bytes: usedBytes,
+  const G = 1e9;
+  // ใส่ทั้ง mac_address และ pin_code ให้เหมือนกัน -> labelOf() ใช้ค่าเดียวกันทั้งสองโหมด
+  const mk = (label, quotaGb, usedGb, vessel = null, remark = null) => ({
+    mac_address: label,
+    pin_code: label,
+    quota_bytes: quotaGb * G,
+    used_bytes: usedGb * G,
     vessel_name: vessel,
+    remark,
   });
 
-  // เกณฑ์ระดับ
-  assert.strictEqual(levelOf(mk('A', 10e9, 6.99e9)), 'ok');
-  assert.strictEqual(levelOf(mk('A', 10e9, 7e9)), 'near');      // 70% พอดี
-  assert.strictEqual(levelOf(mk('A', 10e9, 9.99e9)), 'near');
-  assert.strictEqual(levelOf(mk('A', 10e9, 10e9)), 'full');     // 100% พอดี
-  assert.strictEqual(levelOf(mk('A', 10e9, 13e9)), 'full');     // เกิน 100%
-  assert.strictEqual(levelOf(mk('A', 0, 5e9)), null);           // ไม่มีโควตา
+  // ── 1. ระดับ ──
+  assert.strictEqual(levelOf(mk('A', 10, 6.99)), 'ok');
+  assert.strictEqual(levelOf(mk('A', 10, 7)), 'near'); // 70% พอดี
+  assert.strictEqual(levelOf(mk('A', 10, 9.99)), 'near');
+  assert.strictEqual(levelOf(mk('A', 10, 10)), 'full'); // 100% พอดี
+  assert.strictEqual(levelOf(mk('A', 10, 13)), 'full');
+  assert.strictEqual(levelOf(mk('A', 0, 5)), null); // ไม่มีโควตา
 
-  // รอบที่ 1: P1 near, P2 full, P3 ok -> แจ้ง 2
-  const rows = [mk('P1', 10e9, 7.5e9, 'MANDARIN QUEEN 9'), mk('P2', 10e9, 10e9), mk('P3', 10e9, 1e9)];
-  let state = { version: 1, pins: {} };
-  let step = plan(rows, state);
+  // ── 2. รอบแรก: 70% ของโควตา = เกณฑ์ (7 GB จาก 10 GB) ──
+  const rows = [mk('P1', 10, 7.5, 'MANDARIN QUEEN 9'), mk('P2', 10, 10), mk('P3', 10, 1)];
+  let step = plan(rows, { version: 2, month: monthKey(), items: {} });
   assert.strictEqual(step.transitions.length, 2, 'รอบแรกต้องแจ้ง 2 รายการ');
   assert.deepStrictEqual(step.transitions.map((t) => t.level).sort(), ['full', 'near']);
+  assert.strictEqual(step.transitions.find((t) => t.row.mac_address === 'P1').milestone, 7 * G);
 
-  // รอบที่ 2: ข้อมูลเดิม -> ต้องไม่แจ้งซ้ำ (1 PIN 1 ครั้งต่อระดับ)
-  step = plan(rows, step.next);
+  // ── 3. ข้อมูลเดิม -> ห้ามแจ้งซ้ำ ──
+  let state = step.next;
+  step = plan(rows, state);
   assert.strictEqual(step.transitions.length, 0, 'รอบเดิมต้องไม่แจ้งซ้ำ');
   state = step.next;
 
-  // รอบที่ 3: P1 ใช้เพิ่มเป็น 100% -> แจ้งเฉพาะ near -> full
-  const grew = [mk('P1', 10e9, 10e9, 'MANDARIN QUEEN 9'), mk('P2', 10e9, 10e9), mk('P3', 10e9, 1e9)];
-  step = plan(grew, state);
-  assert.strictEqual(step.transitions.length, 1, 'ต้องแจ้งเฉพาะ P1 ที่ข้ามเป็น full');
-  assert.strictEqual(step.transitions[0].row.pin_code, 'P1');
-  state = step.next;
+  // ── 4. P1 ใช้เพิ่มเป็นเต็ม -> แจ้งเฉพาะ P1 ──
+  step = plan([mk('P1', 10, 10, 'MANDARIN QUEEN 9'), mk('P2', 10, 10), mk('P3', 10, 1)], state);
+  assert.strictEqual(step.transitions.length, 1, 'ต้องแจ้งเฉพาะตัวที่ข้ามเป็น full');
+  assert.strictEqual(step.transitions[0].row.mac_address, 'P1');
+  assert.strictEqual(step.transitions[0].level, 'full');
 
-  // รอบที่ 4: P2 ซื้อแพ็กใหม่ (ใช้ลดลง) -> ไม่แจ้ง และ state รีเซ็ตเป็น ok
-  const topped = [mk('P1', 10e9, 10e9), mk('P2', 10e9, 1e9), mk('P3', 10e9, 1e9)];
-  step = plan(topped, state);
-  assert.strictEqual(step.transitions.length, 0, 'ยอดลดลงต้องไม่แจ้ง');
-  assert.strictEqual(step.next.pins.P2.level, 'ok', 'state ต้องรีเซ็ตเป็น ok');
+  // ── 5. เติมโควตา: 7/10 -> +5 -> เกณฑ์ใหม่ 12.6/15 (ตรงตามสเปก) ──
+  const firedNear = { version: 2, month: monthKey(), items: {
+    M1: { label: 'M1', level: 'near', quota_bytes: 10 * G, used_bytes: 7 * G, milestone_bytes: 10 * G, fired_warn: true, fired_full: false },
+  } };
+  let top = plan([mk('M1', 15, 7)], firedNear);
+  assert.strictEqual(top.transitions.length, 0, 'เพิ่งเติมโควตา ยังไม่ถึงเกณฑ์ใหม่ -> เงียบ');
+  assert.strictEqual(top.quotaChanges.length, 1, 'ต้องรู้ว่าโควตาเปลี่ยน');
+  assert.strictEqual(top.quotaChanges[0].milestone, Math.floor(12.6 * G), 'เกณฑ์ใหม่ = 7 + 70% ของ 8 = 12.6 GB');
+  assert.strictEqual(top.next.items.M1.milestone_bytes, Math.floor(12.6 * G));
 
-  // รอบที่ 5: P2 กลับมา 75% -> แจ้ง near อีกครั้ง (รอบใหม่หลังรีเซ็ต)
-  const again = [mk('P1', 10e9, 10e9), mk('P2', 10e9, 7.5e9), mk('P3', 10e9, 1e9)];
-  step = plan(again, step.next);
-  assert.strictEqual(step.transitions.length, 1);
-  assert.strictEqual(step.transitions[0].row.pin_code, 'P2');
+  // 12.5 GB -> ยังไม่ถึง ; 12.6 GB -> แจ้ง near
+  let s2 = plan([mk('M1', 15, 12.5)], top.next);
+  assert.strictEqual(s2.transitions.length, 0, '12.5 < 12.6 -> เงียบ');
+  let s3 = plan([mk('M1', 15, 12.6)], s2.next);
+  assert.strictEqual(s3.transitions.length, 1, '12.6 GB -> แจ้งเตือนรอบที่ 2');
+  assert.strictEqual(s3.transitions[0].level, 'near');
+  assert.strictEqual(s3.next.items.M1.milestone_bytes, 15 * G, 'หลังเตือน near เกณฑ์ถัดไป = เต็ม');
 
-  // ── เคส "เติม/เปลี่ยนโควตา" = เริ่มรอบใหม่ ต้องแจ้งตามระดับใหม่ ──
-  const G = 1e9;
-  const pin = (quotaGb, usedGb) => ({ pin_code: 'P9', quota_bytes: quotaGb * G, used_bytes: usedGb * G });
+  // เต็ม 15 GB -> แจ้ง full ครั้งเดียว
+  let s4 = plan([mk('M1', 15, 15)], s3.next);
+  assert.strictEqual(s4.transitions.length, 1);
+  assert.strictEqual(s4.transitions[0].level, 'full');
+  s4 = plan([mk('M1', 15, 15)], s4.next);
+  assert.strictEqual(s4.transitions.length, 0, 'เต็มแล้วต้องไม่แจ้งซ้ำ');
 
-  // เดิม 1GB/1GB = full และเคยแจ้งแล้ว -> เติม +1GB (1GB/2GB = 50%)
-  let st = { version: 1, pins: { P9: { level: 'full', quota_bytes: 1 * G } } };
-  let after = plan([pin(2, 1)], st);
-  assert.strictEqual(after.transitions.length, 0, 'เติมแล้วระดับเป็น ok -> ไม่มีอะไรต้องแจ้ง');
-  assert.strictEqual(after.next.pins.P9.level, 'ok');
-  assert.strictEqual(after.next.pins.P9.quota_bytes, 2 * G, 'state ต้องจำ quota ใหม่');
+  // ── 6. ยอดรีเซ็ต (โควตาเดิม) = เริ่มรอบใหม่ ต้องแจ้งได้อีกครั้ง ──
+  const afterReset = plan([mk('M1', 15, 0.5)], s4.next);
+  assert.strictEqual(afterReset.transitions.length, 0, 'ยอดรีเซ็ต -> เงียบ');
+  assert.strictEqual(afterReset.next.items.M1.fired_warn, false, 'ต้องล้าง flag เพื่อให้รอบใหม่แจ้งได้');
+  const backUp = plan([mk('M1', 15, 10.5)], afterReset.next);
+  assert.strictEqual(backUp.transitions.length, 1, 'รอบใหม่ที่ 70% ของ 15 = 10.5 GB -> แจ้ง near');
 
-  // เติมนิดเดียว: 1GB/1.2GB = 83% -> ต้องแจ้ง near แม้ระดับเดิมเป็น full
-  after = plan([pin(1.2, 1)], { version: 1, pins: { P9: { level: 'full', quota_bytes: 1 * G } } });
-  assert.strictEqual(after.transitions.length, 1, 'เติมโควตาแล้วต้องแจ้งตามระดับใหม่');
-  assert.strictEqual(after.transitions[0].level, 'near');
-  assert.strictEqual(after.transitions[0].reason, 'quota_changed');
+  // ── 7. ขึ้นเดือนใหม่ = ล้าง state ทั้งหมด (เกณฑ์ + ตัวนับข้อความ) ──
+  const lastMonth = plan(rows, {
+    version: 2,
+    month: '2000-01',
+    items: { P1: { level: 'near', quota_bytes: 10 * G, used_bytes: 7.5 * G, milestone_bytes: 10 * G, fired_warn: true, fired_full: false } },
+    msg: { month: '2000-01', sent: 42 },
+  });
+  assert.strictEqual(lastMonth.next.month, monthKey(), 'state ต้องเปลี่ยนเป็นเดือนปัจจุบัน');
+  assert.strictEqual(Object.keys(lastMonth.next.items).length, 3, 'ต้องเริ่มเก็บใหม่ทั้งชุด');
+  assert.strictEqual(lastMonth.next.msg.sent, 0, 'ตัวนับข้อความต้องรีเซ็ตเป็น 0');
+  assert.strictEqual(lastMonth.transitions.length, 2, 'เดือนใหม่ -> แจ้งตามเกณฑ์ใหม่ได้อีกครั้ง');
 
-  // เติมแล้วยังเต็ม (เช่น ลดโควตา/แก้ตัวเลข) -> ต้องแจ้ง full
-  after = plan([pin(0.5, 1)], { version: 1, pins: { P9: { level: 'full', quota_bytes: 1 * G } } });
-  assert.strictEqual(after.transitions.length, 1, 'โควตาลดจนเต็ม ต้องแจ้ง');
-  assert.strictEqual(after.transitions[0].level, 'full');
+  // ── 8. ตัวนับข้อความเดินหน้าได้ และคงอยู่ภายในเดือนเดียวกัน ──
+  const bump = plan(rows, { ...lastMonth.next, msg: { month: monthKey(), sent: 3 } });
+  assert.strictEqual(bump.next.msg.sent, 3, 'ต้องรักษายอดที่ส่งไปแล้วในเดือนนี้');
 
-  // โควตาเท่าเดิม + ระดับเท่าเดิม -> เงียบ (กันสแปมรายชั่วโมง)
-  const same = { version: 1, pins: { P9: { level: 'near', quota_bytes: 2 * G } } };
-  after = plan([pin(2, 1.5)], same);
-  assert.strictEqual(after.transitions.length, 0, 'โควตาไม่เปลี่ยนและระดับเดิม -> เงียบ');
-
-  // ใช้ยอดรีเซ็ต (quota เดิม) -> ระดับลดลง เงียบ
-  after = plan([pin(2, 0.2)], same);
-  assert.strictEqual(after.transitions.length, 0, 'ยอดรีเซ็ต -> เงียบ');
-
-  // PIN หายจากรายการ -> ลบออกจาก state เงียบ ๆ
-  step = plan([mk('P3', 10e9, 1e9)], step.next);
-  assert.deepStrictEqual(Object.keys(step.next.pins), ['P3']);
-
-  // ข้อความ: ต้องแยกกลุ่มตามเรือ
-  const msg = buildMessage(plan(rows, { version: 1, pins: {} }).transitions, new Date('2026-11-24T07:00:00Z'));
+  // ── 9. ข้อความ ──
+  const msg = buildMessage(plan(rows, { version: 2, month: monthKey(), items: {} }).transitions, new Date('2026-11-24T07:00:00Z'));
   assert.ok(msg.includes('🚢 MANDARIN QUEEN 9 (🟠 1)'), 'ต้องมีหัวข้อย่อยของเรือ (ใกล้หมด)');
-  assert.ok(msg.includes('🚢 ไม่ระบุเรือ (🔴 1)'), 'PIN ที่ไม่มีชื่อเรือต้องไปอยู่กลุ่ม "ไม่ระบุเรือ"');
-  assert.ok(msg.includes('🔴 P2 · 10.00/10.00 GB (100.0%)'), 'บรรทัด 🔴 ต้องไม่มีคำกำกับหน้า PIN');
+  assert.ok(msg.includes('🚢 ไม่ระบุเรือ (🔴 1)'), 'รายการที่ไม่มีชื่อเรือต้องไปกลุ่ม "ไม่ระบุเรือ"');
+  assert.ok(msg.includes('🔴 P2 · 10.00/10.00 GB (100.0%)'), 'บรรทัด 🔴 ต้องไม่มีคำกำกับหน้า id');
   assert.ok(msg.includes('🟠 P1 · 7.50/10.00 GB (75.0%)'), 'บรรทัด 🟠 ต้องมีตัวเลขถูกต้อง');
-  assert.ok(!msg.includes('หมดแล้ว P') && !msg.includes('ใกล้หมด P'), 'ต้องไม่แสดงคำ หมดแล้ว/ใกล้หมด หน้า PIN');
+  assert.ok(!msg.includes('หมดแล้ว P') && !msg.includes('ใกล้หมด P'), 'ต้องไม่แสดงคำ หมดแล้ว/ใกล้หมด หน้า id');
   assert.ok(msg.includes('รวม 🔴 หมดแล้ว 1 · 🟠 ใกล้หมด 1 รายการ'), 'ต้องมีบรรทัดรวมท้ายข้อความ');
-
-  // เรือที่มี "หมดแล้ว" ต้องขึ้นก่อนเรือที่มีแค่ "ใกล้หมด"
   assert.ok(msg.indexOf('ไม่ระบุเรือ') < msg.indexOf('MANDARIN QUEEN 9'), 'เรือที่มี 🔴 ต้องมาก่อน');
 
-  // vessel_id แทนชื่อเรือ เมื่อไม่มี vessel_name
-  const byId = buildMessage(plan([mk('P9', 10e9, 9e9)], { version: 1, pins: {} }).transitions, new Date());
-  assert.ok(byId.includes('🚢 ไม่ระบุเรือ'), 'ไม่มีทั้งชื่อและ id -> ไม่ระบุเรือ');
+  // trailer จำนวนข้อความ (เปิดด้วย SHOW_MSG_COUNT=1)
+  const prevShow = cfg.msg.showCount;
+  cfg.msg.showCount = true;
+  const withCount = buildMessage(plan(rows, { version: 2, month: monthKey(), items: {} }).transitions, new Date(), [], { sent: 12, max: 300 });
+  assert.ok(withCount.includes('📨 เดือนนี้ส่งแล้ว 12/300 ข้อความ'), 'ต้องมีบรรทัดนับข้อความเมื่อเปิด SHOW_MSG_COUNT');
+  cfg.msg.showCount = prevShow;
 
-  const long = Array.from({ length: 400 }, (_, i) => `🟠 ใกล้หมด PIN-${i} · 7.50/10.00 GB (75.0%)`).join('\n');
+  // ── 10. remark + แบ่งข้อความ ──
+  const longRemark = 'x'.repeat(60);
+  const remarkRow = mk('R1', 10, 9, null, longRemark);
+  const rMsg = buildMessage(plan([remarkRow], { version: 2, month: monthKey(), items: {} }).transitions, new Date());
+  assert.ok(rMsg.includes('…'), 'remark ยาวต้องถูกตัดด้วย …');
+
+  const long = Array.from({ length: 400 }, (_, i) => `🟠 near-${i} · 7.50/10.00 GB (75.0%)`).join('\n');
   assert.ok(chunkMessage(long).length > 1, 'ข้อความยาวต้องถูกแบ่ง');
 
-  console.log('✅ selftest ผ่านทุกข้อ (ระดับ / dedupe / รีเซ็ต / ข้อความ / แบ่งข้อความ)');
+  // ── 11. monthKey ──
+  assert.ok(/^\d{4}-\d{2}$/.test(monthKey()), 'monthKey ต้องเป็น YYYY-MM');
+  assert.strictEqual(monthKey(new Date('2026-12-31T18:00:00Z')), '2027-01', 'ต้องคิดตาม Asia/Bangkok (UTC+7)');
+
+  // ── 12. แยกรหัส MAC / PIN ตาม pattern ──
+  assert.strictEqual(classify('MAC:AABBCCDDEEFF'), 'mac', 'MAC: + hex 12 = MAC');
+  assert.strictEqual(classify('mac:aabbccddeeff'), 'mac', 'ตัวพิมพ์เล็กก็ได้');
+  assert.strictEqual(classify('MAC:AABBCCDDEEF'), 'other', 'hex 11 ตัว = ไม่ใช่');
+  assert.strictEqual(classify('MAC:AABBCCDDEEFF0'), 'other', 'hex 13 ตัว = ไม่ใช่');
+  assert.strictEqual(classify('MAC:GGGGGGGGGGGG'), 'other', 'ไม่ใช่ hex = ไม่ใช่');
+  assert.strictEqual(classify('PIN-000123'), 'pin', 'PIN-000123 = PIN ปกติ');
+  assert.strictEqual(classify('A-1234'), 'pin', 'prefix 1 ตัวก็ได้');
+  assert.strictEqual(classify('MQQ9-1234567890'), 'pin', 'prefix 4 + รหัส 10 = ขอบเขตบน');
+  assert.strictEqual(classify('MQQ99-1234567890'), 'other', 'prefix 5 ตัว = ไม่ใช่');
+  assert.strictEqual(classify('AB-123'), 'other', 'รหัส 3 ตัว = ไม่ใช่');
+  assert.strictEqual(classify('AB-12345678901'), 'other', 'รหัส 11 ตัว = ไม่ใช่');
+
+  // ── 13. labelOf / keyOf + การกรองตามโหมด ──
+  const mixed = [
+    { pin_code: 'MAC:AABBCCDDEEFF', quota_bytes: 10 * G, used_bytes: 9 * G },
+    { pin_code: 'PIN-000123', quota_bytes: 10 * G, used_bytes: 9 * G },
+    { pin_code: '???', quota_bytes: 10 * G, used_bytes: 9 * G },
+  ];
+  const prevSubject = cfg.subject;
+  cfg.subject = 'mac';
+  assert.deepStrictEqual(mixed.filter(matchesSubject).map((r) => r.pin_code), ['MAC:AABBCCDDEEFF']);
+  assert.strictEqual(labelOf({ pin_code: 'MAC:AABBCCDDEEFF' }), 'AA:BB:CC:DD:EE:FF', 'ต้องแปลงเป็นรูปแบบมี :');
+  assert.strictEqual(keyOf({ pin_code: 'mac:aabbccddeeff' }), 'MAC:AABBCCDDEEFF', 'คีย์ state ต้องเป็นตัวพิมพ์ใหญ่');
+  cfg.subject = 'pin';
+  assert.deepStrictEqual(mixed.filter(matchesSubject).map((r) => r.pin_code), ['PIN-000123']);
+  assert.strictEqual(labelOf({ pin_code: 'PIN-000123' }), 'PIN-000123', 'โหมด pin แสดงรหัสเต็ม');
+  cfg.subject = prevSubject;
+
+  console.log('✅ selftest ผ่านทุกข้อ (ระดับ / เกณฑ์หลังเติมโควตา / รีเซ็ตรายเดือน / จำนวนข้อความ / ข้อความ)');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -888,15 +1195,32 @@ function selftest() {
 
 function preview() {
   const rows = [
-    { pin_code: 'PIN-000123', quota_bytes: 10e9, used_bytes: 10e9, vessel_name: 'MANDARIN QUEEN 9', remark: 'ลูกเรือ กะดึก' },
-    { pin_code: 'PIN-000789', quota_bytes: 10e9, used_bytes: 9.62e9, vessel_name: 'MANDARIN QUEEN 9', remark: null },
-    { pin_code: 'PIN-000456', quota_bytes: 5e9, used_bytes: 7.1e9, vessel_name: 'SIRIUS STAR', remark: 'ทดสอบ remark ที่ยาวมากจนเกินสี่สิบตัวอักษรจะถูกตัดด้วยปีกกา' },
-    { pin_code: 'PIN-000999', quota_bytes: 10e9, used_bytes: 8.4e9, vessel_id: 42 },
-    { pin_code: 'PIN-001111', quota_bytes: 10e9, used_bytes: 1.2e9, vessel_name: 'MANDARIN QUEEN 9' },
+    { pin_code: 'MAC:112233445566', quota_bytes: 10e9, used_bytes: 10e9, vessel_name: 'MANDARIN QUEEN 9', remark: 'ลูกเรือ กะดึก' },
+    { pin_code: 'MAC:665544332211', quota_bytes: 10e9, used_bytes: 9.62e9, vessel_name: 'MANDARIN QUEEN 9', remark: null },
+    { pin_code: 'MAC:998877665544', quota_bytes: 5e9, used_bytes: 4.3e9, vessel_name: 'SIRIUS STAR', remark: 'ทดสอบ remark ที่ยาวมากจนเกินสี่สิบตัวอักษรจะถูกตัดด้วยปีกกา' },
+    { pin_code: 'MAC:221100998877', quota_bytes: 10e9, used_bytes: 8.4e9, vessel_id: 42 },
+    { pin_code: 'MAC:AABBCCDDEEFF', quota_bytes: 10e9, used_bytes: 1.2e9, vessel_name: 'MANDARIN QUEEN 9' },
+    { pin_code: 'PIN-000123', quota_bytes: 10e9, used_bytes: 10e9, vessel_name: 'MANDARIN QUEEN 9' },
   ];
-  const { transitions } = plan(rows, { version: 1, pins: {} });
-  console.log(buildMessage(transitions, new Date('2026-11-24T07:00:00Z')));
-  console.log(`\n(${transitions.length} รายการจาก ${rows.length} PIN — PIN-001111 อยู่ที่ 12% จึงไม่ถูกแจ้ง)`);
+  const macs = rows.filter(matchesSubject);
+  const { transitions } = plan(macs, { version: 2, month: monthKey(), items: {} });
+  console.log(buildMessage(transitions, new Date('2026-11-24T07:00:00Z'), [], { sent: 12, max: 300 }));
+  console.log(`\n(${transitions.length} รายการจาก ${macs.length} MAC — MAC:AABBCCDDEEFF อยู่ที่ 12% จึงไม่ถูกแจ้ง)`);
+  console.log('(PIN-000123 ถูกกรองออกในโหมด mac — ดูได้ด้วย SUBJECT=pin)');
+
+  // ตัวอย่าง "เติมโควตา" ตามสเปก: 7/10 -> +5 -> เตือนรอบที่ 2 ที่ 12.6/15
+  const G = 1e9;
+  const st = {
+    version: 2,
+    month: monthKey(),
+    items: { 'MAC:112233445566': { level: 'near', quota_bytes: 10 * G, used_bytes: 7 * G, milestone_bytes: 10 * G, fired_warn: true, fired_full: false } },
+  };
+  const topup = plan([{ pin_code: 'MAC:112233445566', quota_bytes: 15 * G, used_bytes: 7 * G, vessel_name: 'MANDARIN QUEEN 9' }], st);
+  console.log('\n── ตัวอย่างหลังเติมโควตา (10 → 15 GB ตอนใช้ 7 GB) ──');
+  console.log(`เกณฑ์เตือนถัดไป: ${gb(topup.next.items['MAC:112233445566'].milestone_bytes)} GB (คาดหวัง 12.60)`);
+  const hit = plan([{ pin_code: 'MAC:112233445566', quota_bytes: 15 * G, used_bytes: 12.6 * G, vessel_name: 'MANDARIN QUEEN 9' }], topup.next);
+  console.log(`เมื่อใช้ถึง 12.6 GB -> แจ้ง ${hit.transitions.length} รายการ:`);
+  console.log(buildMessage(hit.transitions, new Date('2026-11-24T08:00:00Z')));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -942,6 +1266,18 @@ async function check() {
   cfg.envFile
     ? ok('โหลด .env', path.basename(cfg.envFile))
     : console.log(`ℹ️  ไม่พบไฟล์ .env ที่ ${ENV_FILE} — ใช้ค่าจาก environment ที่ export ไว้`);
+  ok(
+    `โหมดแจ้งเตือน = ${cfg.subject}`,
+    `${cfg.subject === 'mac' ? 'MAC:xxxxxxxxxxxx' : '{Prefix}-{รหัส}'} · report ${cfg.reportName} · เกณฑ์ ${cfg.nearPct}%`,
+  );
+  ok(
+    'pattern ที่ใช้กรอง',
+    `${cfg.subject} = ${cfg.subject === 'mac' ? cfg.patterns.mac : cfg.patterns.pin}`,
+  );
+  ok(
+    'เพดานข้อความเดือนนี้',
+    cfg.msg.maxPerMonth > 0 ? `${cfg.msg.maxPerMonth} ข้อความ (ฝั่งเรา)` : 'ไม่จำกัด (ฝั่งเรา)',
+  );
   if (cfg.auth === 'db') {
     ok('AUTH = db', 'DATABASE_URL ' + mask(cfg.databaseUrl));
   } else if (cfg.auth === 'refresh') {
@@ -991,8 +1327,18 @@ async function check() {
   }
   let rows = [];
   try {
-    rows = await fetchRows();
-    ok('ดึงข้อมูลจาก report', `${rows.length} แถว`);
+    const all = await fetchRows();
+    const counts = all.reduce((acc, row) => {
+      const kind = classify(row.pin_code);
+      acc[kind] = (acc[kind] || 0) + 1;
+      return acc;
+    }, {});
+    rows = all.filter(matchesSubject);
+    ok(
+      'ดึงข้อมูลจาก report',
+      `${all.length} แถว · MAC ${counts.mac || 0} · PIN ${counts.pin || 0} · รูปแบบอื่น ${counts.other || 0}`,
+    );
+    ok(`แถวที่เข้าโหมด ${cfg.subject}`, `${rows.length} แถว`);
   } catch (err) {
     bad('เรียก API/DB ไม่สำเร็จ', err.message.slice(0, 200));
   }
@@ -1194,6 +1540,13 @@ if (process.argv.includes('--selftest')) {
     .then((code) => finish(code))
     .catch((err) => {
       log('❌ ตรวจไม่สำเร็จ:', err.message);
+      finish(1);
+    });
+} else if (process.argv.includes('--quota')) {
+  showQuota()
+    .then((code) => finish(code))
+    .catch((err) => {
+      log('❌ อ่านโควตาไม่สำเร็จ:', err.message);
       finish(1);
     });
 } else if (process.argv.includes('--test-line')) {

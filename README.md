@@ -1,4 +1,4 @@
-# quota-alert — แจ้งเตือนโควตาข้อมูล PIN ทาง LINE (รายชั่วโมง)
+# quota-alert — แจ้งเตือนโควตาข้อมูล MAC / PIN ทาง LINE (รายชั่วโมง)
 
 > โฟลเดอร์นี้ **แยกจากทุก repo** (`~/workspace/quota-alert`) — ไม่ผูกกับ api / backoffice / mkt-app
 > เป็นงาน ops ที่ใช้ report engine ของ backend ผ่าน API เท่านั้น (ไม่มีโค้ดฝั่ง backend อยู่ในนี้)
@@ -21,13 +21,16 @@ cron (ทุกชั่วโมง)
 |---|---|
 | `quota-alert.pins.sql` | SQL ต้นฉบับ (อ่าน/comments) |
 | `register-report.sql` | ลงทะเบียน report เข้า `report_query` (ไม่ต้อง deploy backend) |
-| `quota-alert-line.js` | สคริปต์ cron (+ `--selftest`) |
+| `quota-alert-line.js` | สคริปต์ cron (+ `--selftest`, `--quota`) |
 | `.env.example` | ตัวอย่างค่าตั้ง |
 | `README.md` | ไฟล์นี้ |
 
 ---
 
 ## 1. ลงทะเบียน report (ครั้งเดียว)
+
+ใช้ report **ตัวเดียว** (`quota_alert.pins`) ทั้งโหมด MAC และ PIN — รหัส MAC ถูกเก็บใน
+`pin_codes.code` อยู่แล้วในรูปแบบ `MAC:<hex 12>` (companion channel ของ `mac_credentials`)
 
 ```bash
 psql "$DATABASE_URL" -f register-report.sql
@@ -36,7 +39,7 @@ psql "$DATABASE_URL" -f register-report.sql
 ตรวจว่าขึ้นทะเบียนแล้ว:
 
 ```bash
-curl -s "$API/admin/reports/catalog" -H "Authorization: Bearer $TOKEN" | jq '.data[] | select(.name=="quota_alert.pins")'
+psql "$DATABASE_URL" -c "select name, version, is_active from report_query where name = 'quota_alert.pins'"
 ```
 
 ทดสอบเรียกด้วยมือ:
@@ -44,11 +47,11 @@ curl -s "$API/admin/reports/catalog" -H "Authorization: Bearer $TOKEN" | jq '.da
 ```bash
 curl -s -X POST "$API/admin/reports/quota_alert.pins/run" \
   -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-  -d '{"params":{},"page":1,"page_size":5}' | jq '.total, .data[0]'
+  -d '{"params":{},"page":1,"page_size":5}' | jq '.total, .data[].pin_code'
 ```
 
-> SQL ใน report กรอง **revoked** และ **หมดอายุ (`valid_until`)** ออกให้แล้ว
-> แต่ **ไม่กรอง PIN ที่ใช้ครบ 100%** เพราะนั่นคือกลุ่มที่ต้องแจ้ง
+> SQL กรอง **revoked** + **หมดอายุ (`valid_until`)** ให้แล้ว แต่ **ไม่กรองตัวที่ใช้ครบ 100%**
+> (นั่นคือกลุ่มที่ต้องแจ้ง) — การแยกว่าแถวไหนเป็น MAC/ PIN ทำฝั่ง Node ด้วย regex
 
 ## 2. ตั้งค่า
 
@@ -109,6 +112,7 @@ cp .env.example .env && vi .env     # API_BASE_URL = https://hicrew-staging-api.
 | 5 | `node quota-alert-line.js --check` | ต้องขึ้น ✅ ทั้งหมด |
 | 6 | `DRY_RUN=1 node quota-alert-line.js` | ดูข้อความจริง (ไม่ส่ง LINE) |
 | 7 | `node quota-alert-line.js` | รันจริง 1 ครั้ง → สร้าง state |
+| 8 | `node quota-alert-line.js --quota` | LINE token (ดูจำนวนข้อความที่ใช้เดือนนี้) |
 
 > `SKIP_LINE_CHECK=1` ใช้ตอนทดสอบเฉพาะฝั่ง API (LINE ยังไม่พร้อม)
 > `DRY_RUN=1` ไม่บันทึก state → รันซ้ำได้ไม่มีผลข้างเคียง
@@ -121,19 +125,22 @@ cp .env.example .env && vi .env     # API_BASE_URL = https://hicrew-staging-api.
 📊 แจ้งเตือนโควตาข้อมูล — 24 Nov 2026, 14:00
 
 🚢 MANDARIN QUEEN 9 (🔴 1 · 🟠 1)
-  🔴 PIN-000123 · ลูกเรือ กะดึก · 10.00/10.00 GB (100.0%)
-  🟠 PIN-000789 · 9.62/10.00 GB (96.2%)
+  🔴 AA:BB:CC:11:22:33 · ลูกเรือ กะดึก · 10.00/10.00 GB (100.0%)
+  🟠 AA:BB:CC:44:55:66 · 9.62/10.00 GB (96.2%)
 
-🚢 SIRIUS STAR (🔴 1)
-  🔴 PIN-000456 · 7.10/5.00 GB (142.0%)
+🚢 SIRIUS STAR (🟠 1)
+  🟠 AA:BB:CC:77:88:99 · 4.30/5.00 GB (86.0%)
 
 🚢 เรือ #42 (🟠 1)
-  🟠 PIN-000999 · 8.40/10.00 GB (84.0%)
+  🟠 AA:BB:CC:00:11:22 · 8.40/10.00 GB (84.0%)
 
-รวม 🔴 หมดแล้ว 2 · 🟠 ใกล้หมด 2 รายการ
+รวม 🔴 หมดแล้ว 1 · 🟠 ใกล้หมด 3 รายการ
 ```
 
-รูปแบบบรรทัด: `<สี> <PIN> · <remark> · <used>/<quota> GB (<pct>)`
+รูปแบบบรรทัด: `<สี> <MAC หรือ PIN> · <remark> · <used>/<quota> GB (<pct>)`
+
+- โหมด `SUBJECT=mac` (ค่าเริ่มต้น) → บรรทัดละ 1 **MAC**
+- โหมด `SUBJECT=pin` → บรรทัดละ 1 **PIN** (แบบเดิม)
 
 ### เมื่อมีการเติม/เปลี่ยนโควตา
 
@@ -160,16 +167,102 @@ cp .env.example .env && vi .env     # API_BASE_URL = https://hicrew-staging-api.
 
 ## ตรรกะการแจ้ง (สำคัญ)
 
+สคริปต์ **ไม่เทียบระดับอย่างเดียวแล้ว** แต่เก็บ "เกณฑ์ถัดไป (bytes)" ไว้ใน `state.json`
+เพราะหลังเติมโควตา เกณฑ์ 70% ต้องคำนวณใหม่จากยอดที่ใช้อยู่
+
+### เกณฑ์คืออะไร
+
+| สถานะ | เกณฑ์แจ้งเตือน (milestone) |
+|---|---|
+| รอบแรกของโควตาก้อนหนึ่ง | `NEAR_PCT% × quota` เช่น 70% ของ 10 GB = **7 GB** |
+| หลังเติมโควตา (+N GB) | `used + NEAR_PCT% × (quota ใหม่ − used)` |
+| หลังเตือน 🟠 ไปแล้ว | เกณฑ์ถัดไป = **เต็ม** (`used ≥ quota`) |
+
+**ตัวอย่างตามสเปก (ต้องได้แบบนี้เป๊ะ)**
+
+| ขั้น | used | quota | เกณฑ์ | ผล |
+|---|---|---|---|---|
+| 1 | 7 GB | 10 GB | 7 GB | 🟠 เตือนรอบที่ 1 — `7.00/10.00 GB (70.0%)` |
+| 2 | เติม +5 GB | 15 GB | 7 + 70%×(15−7) = **12.6 GB** | เงียบ (ยังไม่ถึง) |
+| 3 | 12.6 GB | 15 GB | 15 GB | 🟠 เตือนรอบที่ 2 — `12.60/15.00 GB (84.0%)` |
+| 4 | 15 GB | 15 GB | — | 🔴 เตือนครั้งเดียว (หมด) |
+
+> สังเกตว่าเปอร์เซ็นต์ที่เห็นตอนเตือนรอบที่ 2 คือ **84%** ไม่ใช่ 70% — นี่คือความตั้งใจ:
+> เตือน 1 ครั้งต่อการเติม 1 ครั้ง โดยนับจาก "ส่วนที่เหลือหลังเติม"
+
+### ตารางตัดสินใจ
+
 | สถานการณ์ | แจ้งไหม | state |
 |---|---|---|
-| PIN ยังไม่เคยแจ้ง ใช้ไป 75% | ✅ near | `near` |
-| รอบถัดไปยัง 78% | ❌ | `near` |
-| ใช้ไปถึง 100% | ✅ full | `full` |
-| รอบถัดไปยัง 100% | ❌ | `full` |
-| ซื้อแพ็กใหม่ ใช้ลดลงเป็น 20% | ❌ (เงียบ) | `ok` |
-| กลับมาถึง 72% อีกครั้ง | ✅ near | `near` |
-| PIN หายจากรายการ (ลบ/หมดอายุ) | ❌ | ลบออก |
-| `quota_bytes` = 0 / NULL | ❌ | ไม่เก็บ |
+| ยอดยังไม่ถึงเกณฑ์ | ❌ | คงเกณฑ์เดิม |
+| ยอดถึงเกณฑ์ (ยังไม่เคยเตือนรอบนี้) | ✅ 🟠 | `fired_warn=true`, เกณฑ์ถัดไป = เต็ม |
+| ยอดถึงโควตา | ✅ 🔴 | `fired_full=true` |
+| เต็มแล้วรอบถัดไป | ❌ | — |
+| **เติมโควตา** (quota เพิ่ม) | เงียบถ้ายอดยังไม่ถึงเกณฑ์ใหม่ + แนบ `♻️ ปรับโควตา` | เริ่มรอบใหม่ (ล้าง flag) |
+| ยอดรีเซ็ต (ลดลง > 10%) | ❌ | เริ่มรอบใหม่ (ล้าง flag) |
+| **ขึ้นเดือนใหม่** | รีเซ็ตทุกอย่าง (เกณฑ์ + ตัวนับข้อความ) | `month` เปลี่ยน → ล้าง `items`/`msg` |
+| แถวหายจากรายการ (ลบ/หมดอายุ) | ❌ | ลบออก |
+
+ปิดส่วน `♻️` ได้ด้วย `NOTIFY_QUOTA_CHANGE=0`
+
+---
+
+## แยก MAC / PIN ด้วย pattern (ค่าเริ่มต้น = `SUBJECT=mac`)
+
+รหัสทุกตัวอยู่ใน `pin_codes.code` ที่เดียว — บอทจึง**กรองด้วย regex** ไม่ต้องมี report เพิ่ม
+
+| ประเภท | รูปแบบ | ตัวอย่าง |
+|---|---|---|
+| MAC (companion channel ของ `mac_credentials`) | `MAC:` + hex 12 ตัว | `MAC:AABBCCDDEEFF` |
+| PIN ปกติ | `{Prefix 1-4}-{4-10}` | `PIN-000123`, `MQQ9-1234567890` |
+| อื่น ๆ | ไม่เข้าโหมดไหน (นับเป็น `other` ใน log) | `???` |
+
+```bash
+SUBJECT=mac     # แจ้งเฉพาะ MAC (ค่าเริ่มต้น) — แสดงเป็น AA:BB:CC:DD:EE:FF
+SUBJECT=pin     # แจ้งเฉพาะ PIN ปกติ — แสดงรหัสเต็ม
+```
+
+แก้ pattern ได้ผ่าน env (ไม่ต้องแก้โค้ด):
+
+```bash
+MAC_PATTERN='^MAC:[0-9A-F]{12}$'
+PIN_PATTERN='^[A-Za-z0-9]{1,4}-[A-Za-z0-9]{4,10}$'
+```
+
+สิ่งที่ต้องรู้:
+- **ฐานโควตา/ยอดใช้** ของแถว MAC มาจาก **quota node ของเจ้าของ** (ระบบเป็น one-node-per-owner)
+  → ถ้าเจ้าของเดียวกันมีหลาย MAC แต่ละบรรทัดจะแสดงเลขชุดเดียวกัน
+- ถ้าต้องการยอดรายอุปกรณ์จริง ๆ ต้องดูจาก `radius_session` (ยังไม่ได้ทำ — บอกได้ถ้าต้องการ)
+- ตัวเลข `MAC`/`PIN`/`other` ที่กรองได้จะขึ้นใน log ทุกรอบ และใน `--check`
+
+## นับจำนวนข้อความ LINE ต่อเดือน
+
+```bash
+node quota-alert-line.js --quota
+```
+
+อ่านจาก LINE ตรง ๆ (ไม่ต้องเดา):
+- `GET /v2/bot/message/quota` → เพดานของแผน (`limited` = มีตัวเลข / `none` = ไม่จำกัด)
+- `GET /v2/bot/message/quota/consumption` → `totalUsage` ที่ใช้ไปแล้วในเดือนนี้
+
+ตัวอย่างผลลัพธ์
+
+```
+── โควตาข้อความ LINE ─────────────────────
+เดือน (Asia/Bangkok) : 2026-11
+เพดานของแผน        : 300 ข้อความ/เดือน
+LINE แจ้งว่าใช้ไป    : 47
+เหลือ               : 253
+บอทนับเอง (เดือนนี้) : 47
+```
+
+นอกจากคำสั่งนี้ บอทยัง:
+- **บันทึกทุกครั้งที่ส่ง** ลง `state.msg.sent` (รีเซ็ตเมื่อขึ้นเดือนใหม่) + log `📨 LINE quota เดือนนี้: ...` ทุกรอบ
+- **หยุดส่งเองเมื่อเหลือ 0** (อ่านจาก LINE ก่อนส่งทุกครั้ง, ถ้าอ่านไม่ได้ก็ส่งต่อได้)
+- **จำกัดเพดานฝั่งเรา** ด้วย `MAX_MSG_PER_MONTH` (เช่น 250 เพื่อกันชนเพดานแผน)
+- แนบ `📨 เดือนนี้ส่งแล้ว N ข้อความ` ท้ายข้อความได้ด้วย `SHOW_MSG_COUNT=1`
+
+> 1 ครั้งที่ push ถ้าแบ่งเป็น 3 chunk = นับ **3 ข้อความ** (สคริปต์นับตาม chunk จริง)
 
 ---
 
@@ -398,7 +491,7 @@ docker compose --env-file .env.prod run --rm --entrypoint node quota-alert \
 ### ดู log / สถานะเร็ว ๆ
 
 ```bash
-./status.sh                 # container + heartbeat + รอบถัดไป + log 15 บรรทัด
+./status.sh                 # container + heartbeat + โหมด + จำนวนข้อความเดือนนี้ + log 15 บรรทัด
 tail -40 data/quota-alert.log
 cat data/heartbeat          # "<epoch> <exit code>"
 ```

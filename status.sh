@@ -36,6 +36,30 @@ else
 fi
 
 echo
+echo "── โหมด + จำนวนข้อความเดือนนี้ ───────────────"
+MODE=$(grep -E '^SUBJECT=' .env 2>/dev/null | tail -1 | cut -d= -f2 | tr -d ' \r')
+MODE=${MODE:-mac}
+STATE="${STATE:-data/state.json}"
+if [ -f "$STATE" ]; then
+  MODE="$MODE" STATE="$STATE" node -e '
+    const fs = require("fs");
+    const state = JSON.parse(fs.readFileSync(process.env.STATE, "utf8"));
+    const month = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Bangkok", year: "numeric", month: "2-digit" })
+      .format(new Date()).slice(0, 7);
+    const sameMonth = state.month === month;
+    const sent = sameMonth ? Number((state.msg && state.msg.sent) || 0) : 0;
+    const items = Object.keys(state.items || state.pins || {}).length;
+    console.log(`โหมด         : ${process.env.MODE} (${process.env.MODE === "pin" ? "ราย PIN" : "ราย MAC"})`);
+    console.log(`เดือน        : ${month}${sameMonth ? "" : " (state ยังไม่รีเซ็ต — จะเริ่มใหม่รอบถัดไป)"}`);
+    console.log(`ติดตามอยู่    : ${items} รายการ`);
+    console.log(`ส่งแล้วเดือนนี้ : ${sent} ข้อความ (ดูเพดานจริง: node quota-alert-line.js --quota)`);
+  ' 2>/dev/null || echo "โหมด         : $MODE (อ่าน state ไม่ได้)"
+else
+  echo "โหมด         : $MODE"
+  echo "ยังไม่มี state (ยังไม่เคยส่งข้อความ หรือ DRY_RUN เปิดอยู่)"
+fi
+
+echo
 echo "── 15 บรรทัดล่าสุดของ log ───────────────────"
 if [ -f "$LOG" ]; then
   tail -15 "$LOG"
