@@ -32,7 +32,11 @@
    | Greeting messages | **Disable** | เหตุผลเดียวกัน |
    | Webhook | ไม่ต้องตั้ง (ปิดไว้ได้) | บอทนี้ส่งอย่างเดียว ไม่รับ event |
    | Response mode | **Bot** | ต้องมีเพื่อให้ push ได้เต็มที่ |
-4. กลับไปที่ OA Manager → **Settings → Response settings** → ปิด **Chat** ถ้าไม่ต้องการให้คนทักแล้วมีคนตอบ
+4. **ต้องเปิด "Allow bot to join group chats"** (แท็บ Messaging API) — **ค่าเริ่มต้นคือปิด** ถ้าไม่เปิด
+   บอทจะถูกปฏิเสธ/เด้งออกจากกลุ่มทันทีที่ถูกเชิญ
+5. OA Manager → **Settings → Response settings → Chat** ควรเปิดไว้ (ถ้าปิดบางกรณีบอทเข้ากลุ่มไม่ได้)
+
+> ⚠️ LINE อนุญาต **OA ได้เพียง 1 ตัวต่อกลุ่ม** — ถ้าในกลุ่มมี OA อื่นอยู่แล้ว ต้องเอาตัวเก่าออกก่อน
 
 > ⚠️ **แผนฟรี/ถูกมีเพดานข้อความ/เดือน** (เช่น 300) — ดูตัวเลขจริงด้วย `--quota` ในเฟส 6
 > 1 ครั้งที่ push ถ้าแบ่งเป็น 3 chunk = นับ 3 ข้อความ (บอทนับตาม chunk จริง)
@@ -255,7 +259,8 @@ git checkout <commit>
 
 ```
 [ ] เฟส 0  เปิด Messaging API + ปิด auto-reply/greeting + issue token
-[ ] เฟส 1  ได้ groupId (ขึ้นต้นด้วย C) และบอทอยู่ในกลุ่มแล้ว
+[ ] เฟส 0  เปิด "Allow bot to join group chats" = Allow (ค่าเริ่มต้นของ LINE คือปิด)
+[ ] เฟส 1  ได้ groupId (ขึ้นต้นด้วย C) และบอทอยู่ในกลุ่มแล้ว (ตรวจด้วย members/count)
 [ ] เฟส 2  curl: /v2/bot/info → 200 · quota → limited/300 · push → {}
 [ ] เฟส 3  docker + docker compose + git พร้อม · curl API ได้ 200
 [ ] เฟส 4  .env.prod ครบ 5 ค่าหลัก (API_BASE_URL, LINE_CHANNEL_TOKEN, LINE_GROUP_ID, LOGTO_*, AUTH=refresh) + chmod 600 + symlink .env
@@ -278,4 +283,8 @@ git checkout <commit>
 | `docker compose logs` ว่าง | เวอร์ชันเก่ายังไม่ tee log | อัปเดตเป็น commit ที่มี `ef98fc5` ขึ้นไป |
 | healthcheck `unhealthy` | seed token ไม่สำเร็จ / รอบแรก exit≠0 | ดู `docker compose logs` แล้ว seed ใหม่ |
 | ข้อความไม่เข้า | บอทไม่ได้อยู่ในกลุ่ม / `to` ผิด / เพดานหมด | `--quota` + เชิญบอทใหม่ |
+| **บอทเด้งออกจากกลุ่มทันทีที่เชิญ** | ยังไม่เปิด **Allow bot to join group chats** (LINE ปิดเป็นค่าเริ่มต้น) | Developers Console → Messaging API → Allow bot to join group chats → **Allow** → เชิญใหม่ |
+| บอทเข้าค้างสถานะรอ | กลุ่มเปิด approval flow | ให้แอดมินกลุ่มอนุมัติ |
+| เชิญแล้วเด้งออกอีก ทั้งที่เปิด Allow แล้ว | ในกลุ่มมี OA อื่นอยู่แล้ว (LINE ให้ OA ได้ 1 ตัว/กลุ่ม) | สร้างกลุ่มใหม่ หรือเอา OA ตัวเก่าออก |
+| ตรวจว่าบอทอยู่จริงไหม | — | `curl -s "https://api.line.me/v2/bot/group/$GROUP/members/count" -H "Authorization: Bearer $TOKEN"` → `{"count":N}` |
 | ตัวเลขซ้ำกันหลายบรรทัด | MAC หลายตัวอยู่ใต้เจ้าของเดียวกัน (one-node-per-owner) | เป็นพฤติกรรมของระบบ — ใช้ `SUBJECT=pin` ถ้าต้องการราย PIN |
