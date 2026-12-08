@@ -571,6 +571,42 @@ function postTopupMilestone(row, nearPct = cfg.nearPct) {
 }
 
 /**
+ * กันปัญหา "รายงานคืนหลายแถวต่อรหัสเดียว"
+ * (เช่น เจ้าของมี quota node ที่ is_primary = true มากกว่า 1 แถว)
+ *
+ * ถ้าไม่กัน: state เก็บได้แค่แถวสุดท้าย -> ชั่วโมงถัดไปเจออีกแถวที่ยอดต่างกัน
+ * ถูกตีความเป็น "ยอดรีเซ็ต" -> ล้าง flag -> แจ้งซ้ำทุกชั่วโมง
+ *
+ * เลือกเก็บแถวที่ "แย่ที่สุด" (used/quota สูงสุด) เพื่อไม่ให้พลาดการแจ้งเตือน
+ */
+function dedupeRows(rows) {
+  const byKey = new Map();
+  const duplicateKeys = new Set();
+
+  for (const row of rows) {
+    const key = keyOf(row);
+    if (!key) continue;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, row);
+      continue;
+    }
+    duplicateKeys.add(key);
+    const pctOf = (r) => {
+      const q = Number(r.quota_bytes || 0);
+      return q > 0 ? Number(r.used_bytes || 0) / q : -1;
+    };
+    const nextPct = pctOf(row);
+    const prevPct = pctOf(prev);
+    if (nextPct > prevPct || (nextPct === prevPct && Number(row.quota_bytes || 0) > Number(prev.quota_bytes || 0))) {
+      byKey.set(key, row);
+    }
+  }
+
+  return { rows: [...byKey.values()], duplicateKeys: [...duplicateKeys] };
+}
+
+/**
  * เทียบกับ state เดิม -> รายการที่ต้องแจ้ง + state ใหม่
  *
  * กติกา (state v2 — เก็บ "เกณฑ์ถัดไป" ไม่ใช่แค่ระดับ):
@@ -615,7 +651,8 @@ function plan(rows, prevState, nearPct = cfg.nearPct) {
     const prevQuota = prev && prev.quota_bytes != null ? Number(prev.quota_bytes) : null;
     const prevUsed = prev && prev.used_bytes != null ? Number(prev.used_bytes) : null;
     const quotaChanged = prevQuota !== null && prevQuota !== quota;
-    const usageReset = prevUsed !== null && used < prevUsed * 0.9; // ยอดลดเกิน 10% = เริ่มรอบใหม่
+    // ต้องลดเกินครึ่งถึงถือว่า "รอบใหม่" (เดิม 10% ไวเกินไป ทำให้แถวซ้ำปลดล็อก flag)
+    const usageReset = prevUsed !== null && prevUsed > 0 && used < prevUsed * 0.5;
 
     let firedWarn = prev ? Boolean(prev.fired_warn) : false;
     let firedFull = prev ? Boolean(prev.fired_full) : false;
@@ -642,6 +679,15 @@ function plan(rows, prevState, nearPct = cfg.nearPct) {
     } else if (used >= milestone && !firedWarn) {
       firedWarn = true;
       level2 = 'near';
+    }
+
+    if (cfg.verbose) {
+      log(
+        `  · ${key} level=${level} used=${gb(used)}/${gb(quota)} GB ` +
+          `milestone=${gb(milestone)} fired_w=${firedWarn} fired_f=${firedFull}` +
+          `${quotaChanged ? ' quotaChanged' : ''}${usageReset ? ' usageReset' : ''}` +
+          ` -> ${level2 || 'silent'}`,
+      );
     }
 
     const triggeredAt = level2 ? milestone : null;
@@ -927,7 +973,14 @@ async function main() {
     }
 
     const all = await fetchRows();
-    const rows = all.filter(matchesSubject);
+    const filtered = all.filter(matchesSubject);
+    const { rows, duplicateKeys } = dedupeRows(filtered);
+    if (duplicateKeys.length) {
+      log(
+        `⚠️  พบรหัสซ้ำในรายงาน ${duplicateKeys.length} รหัส ` +
+          `(${duplicateKeys.slice(0, 5).join(', ')}${duplicateKeys.length > 5 ? ', …' : ''}) — ใช้แถวที่ใช้ % สูงสุด`,
+      );
+    }
     const counts = all.reduce((acc, row) => {
       const kind = classify(row.pin_code);
       acc[kind] = (acc[kind] || 0) + 1;
