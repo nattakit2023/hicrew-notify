@@ -12,12 +12,15 @@
  *           PIN -> {Prefix 1-4}-{4-10}  (SUBJECT=mac = ค่าเริ่มต้น / pin = เฉพาะ PIN)
  *   2. คิด "เกณฑ์แจ้งเตือนถัดไป" เป็นจำนวน bytes (ไม่ใช่แค่ระดับ):
  *        รอบแรก      = NEAR_PCT% ของโควตา          เช่น 70% ของ 10 GB = 7 GB
- *        หลังเติม     = used + NEAR_PCT% ของส่วนต่าง  เช่น 7 + 70%×(15-7) = 12.6 GB
+ *        หลังเติม     = used_at_topup + NEAR_PCT% ของส่วนต่าง เช่น 7 + 70%×(15-7) = 12.6 GB
+ *                       (ใช้ยอดที่เห็นก่อนเติมใน state — ไม่ใช่ยอดปัจจุบันในรายงาน)
  *        หลังเตือน 🟠 = เต็ม (used >= quota)
  *   3. แจ้งเมื่อยอดข้ามเกณฑ์ที่ยังไม่เคยแจ้ง — ไม่แจ้งซ้ำในรอบเดิม
  *      เติมโควตา = เริ่มรอบใหม่ (แนบ ♻️) · ยอดรีเซ็ต = เริ่มรอบใหม่
  *      ขึ้นเดือนใหม่ = ล้างเกณฑ์ + ตัวนับข้อความทั้งหมด
  *   4. ส่งรวมเป็นข้อความเดียวต่อรอบ + นับจำนวนข้อความที่ใช้ในเดือน (LINE quota)
+ *      - ไม่มีอะไรต้องแจ้ง = ไม่เรียก LINE API เลย
+ *      - ถึงเพดานข้อความ = ข้ามโดยไม่บันทึก state (การแจ้งจะไม่หายถาวร)
  *
  * การยืนยันตัวตน (เลือกด้วย env AUTH)
  *   AUTH=logto  LOGTO_ENDPOINT + LOGTO_CLIENT_ID + LOGTO_CLIENT_SECRET
@@ -562,10 +565,16 @@ function initialMilestone(row, nearPct = cfg.nearPct) {
  *   ก่อนเติม  used 7 / quota 10  -> เตือนรอบที่ 1 ที่ 7 GB
  *   เติม +5   -> quota 15, used 7 -> เกณฑ์ใหม่ = 7 + 70% ของ (15-7) = 7 + 5.6 = 12.6 GB
  *   เตือนรอบที่ 2 ที่ 12.6/15 GB (84%)
+ *
+ * สำคัญ: ฐานต้องเป็น "ยอดที่ใช้ตอนเติม" (baseUsed) ไม่ใช่ยอดปัจจุบัน
+ * เพราะ cron อาจเห็นการเติมช้ากว่าที่เติมจริง (ระหว่างนั้นมีคนใช้เพิ่ม)
+ *   เช่น เติมตอน 10/10 (+10 -> quota 20) ถ้าไปคิดที่ยอด 17 -> 19.1 GB (ผิด)
+ *   แต่ถ้าใช้ baseUsed = 10 -> 10 + 70% ของ 10 = 17 GB (ถูกต้อง)
  */
-function postTopupMilestone(row, nearPct = cfg.nearPct) {
+function postTopupMilestone(row, nearPct = cfg.nearPct, baseUsed = null) {
   const quota = Number(row.quota_bytes || 0);
-  const used = Number(row.used_bytes || 0);
+  const used =
+    baseUsed === null || baseUsed === undefined ? Number(row.used_bytes || 0) : Number(baseUsed);
   const remaining = Math.max(quota - used, 0);
   return Math.floor(used + (Number(nearPct) / 100) * remaining);
 }
@@ -663,7 +672,7 @@ function plan(rows, prevState, nearPct = cfg.nearPct) {
       firedWarn = false;
       firedFull = false;
       milestone = quotaChanged && quota > prevQuota
-        ? postTopupMilestone(row, nearPct) // เติม -> เกณฑ์จากส่วนที่เหลือ
+        ? postTopupMilestone(row, nearPct, prevUsed) // เติม -> เกณฑ์จากยอดที่เห็นก่อนเติม (ไม่ใช่ยอดปัจจุบัน)
         : initialMilestone(row, nearPct);  // รอบแรก/รีเซ็ต -> nearPct% ของโควตา
     } else {
       milestone = prev.milestone_bytes != null
@@ -691,6 +700,8 @@ function plan(rows, prevState, nearPct = cfg.nearPct) {
     }
 
     const triggeredAt = level2 ? milestone : null;
+    // เก็บเกณฑ์ของรอบนี้ไว้ก่อน — ถ้าแจ้งแล้ว ตัวแปร milestone จะถูกตั้งเป็น quota
+    const roundMilestone = milestone;
     if (level2) {
       // หลังเตือนแล้ว เกณฑ์ถัดไปคือ "เต็ม" (โควตาก้อนนี้)
       milestone = quota;
@@ -708,7 +719,7 @@ function plan(rows, prevState, nearPct = cfg.nearPct) {
     };
 
     if (quotaChanged) {
-      quotaChanges.push({ row, level, prevQuota, quota, milestone });
+      quotaChanges.push({ row, level, prevQuota, quota, milestone: roundMilestone });
     }
 
     if (level2) {
@@ -1024,14 +1035,23 @@ async function main() {
     const msgSent = Number((next.msg && next.msg.sent) || 0);
     const maxMsg = cfg.msg.maxPerMonth;
 
-    // เพดานที่เราตั้งเอง (กันใช้เกินแผน LINE)
-    if (maxMsg > 0 && msgSent >= maxMsg) {
-      log(`⛔ ถึงเพดานข้อความรายเดือนที่ตั้งไว้แล้ว (${msgSent}/${maxMsg}) — ข้ามการส่งรอบนี้`);
+    // สร้างข้อความก่อน — ไม่มีอะไรต้องแจ้ง = ไม่แตะ LINE API เลย (กันเสีย quota/rate limit เปล่า)
+    const message = buildMessage(transitions, new Date(), quotaChanges, { sent: msgSent, max: maxMsg });
+    if (!message) {
+      log('ไม่มีใครข้ามเกณฑ์ — ไม่ส่งข้อความ (ไม่เรียก LINE API)');
       if (!cfg.dryRun) saveState(next);
       return 0;
     }
 
+    // เพดานที่เราตั้งเอง (กันใช้เกินแผน LINE) — ข้ามโดย "ไม่บันทึก state"
+    // (ไม่งั้น fired_warn/fired_full จะถูกบันทึกทังที่ไม่ได้ส่ง -> การแจ้งหายถาวร)
+    if (maxMsg > 0 && msgSent >= maxMsg) {
+      log(`⛔ ถึงเพดานข้อความรายเดือนที่ตั้งไว้แล้ว (${msgSent}/${maxMsg}) — ข้ามการส่งรอบนี้ (ไม่บันทึก state)`);
+      return 0;
+    }
+
     // เพดานจริงจาก LINE (best-effort: อ่านไม่ได้ก็ไม่ทำให้รอบนี้ล้ม)
+    // เรียกเฉพาะเมื่อมีข้อความจะส่งจริงแล้วเท่านั้น
     let official = null;
     if (!cfg.dryRun && cfg.line.token) {
       try {
@@ -1042,8 +1062,7 @@ async function main() {
             `${official.remaining === null ? '' : ` · เหลือ ${official.remaining}`}`,
         );
         if (official.remaining !== null && official.remaining <= 0) {
-          log('⛔ LINE แจ้งว่าโควตาข้อความเดือนนี้หมดแล้ว — ข้ามการส่งรอบนี้');
-          if (!cfg.dryRun) saveState(next);
+          log('⛔ LINE แจ้งว่าโควตาข้อความเดือนนี้หมดแล้ว — ข้ามการส่งรอบนี้ (ไม่บันทึก state)');
           return 0;
         }
       } catch (err) {
@@ -1051,19 +1070,14 @@ async function main() {
       }
     }
 
-    const message = buildMessage(transitions, new Date(), quotaChanges, { sent: msgSent, max: maxMsg });
-    if (message) {
-      const sent = await pushLine(message);
-      next.msg = {
-        month,
-        sent: msgSent + Number(sent || 0),
-        line_used: official ? official.used : (next.msg && next.msg.line_used != null ? next.msg.line_used : null),
-        updated_at: new Date().toISOString(),
-      };
-      log(`📨 สะสมเดือนนี้ ${next.msg.sent}${maxMsg > 0 ? `/${maxMsg}` : ''} ข้อความ`);
-    } else {
-      log('ไม่มีใครข้ามเกณฑ์ — ไม่ส่งข้อความ');
-    }
+    const sent = await pushLine(message);
+    next.msg = {
+      month,
+      sent: msgSent + Number(sent || 0),
+      line_used: official ? official.used : (next.msg && next.msg.line_used != null ? next.msg.line_used : null),
+      updated_at: new Date().toISOString(),
+    };
+    log(`📨 สะสมเดือนนี้ ${next.msg.sent}${maxMsg > 0 ? `/${maxMsg}` : ''} ข้อความ`);
 
     if (!cfg.dryRun) saveState(next);
     return 0;
@@ -1159,6 +1173,36 @@ function selftest() {
   assert.strictEqual(s3.transitions.length, 1, '12.6 GB -> แจ้งเตือนรอบที่ 2');
   assert.strictEqual(s3.transitions[0].level, 'near');
   assert.strictEqual(s3.next.items.M1.milestone_bytes, 15 * G, 'หลังเตือน near เกณฑ์ถัดไป = เต็ม');
+
+  // ── 5b. เติมโควตา แต่ cron เห็นช้ากว่าที่เติม (มียอดใช้เพิ่มระหว่างนั้น) ──
+  // เกณฑ์ต้องคิดจาก "ยอดตอนเติม" (baseUsed = prev.used_bytes) ไม่ใช่ยอดปัจจุบัน
+  const fullBefore = (quotaGb, usedGb) => ({ version: 2, month: monthKey(), items: {
+    M1: { label: 'M1', level: 'full', quota_bytes: quotaGb * G, used_bytes: usedGb * G, milestone_bytes: quotaGb * G, fired_warn: true, fired_full: true },
+  } });
+  // 10/10 -> เติม +10 (quota 20) ; cron เห็นทีเดียวตอน 17/20 -> เกณฑ์ = 10 + 70%×10 = 17 GB -> ต้องแจ้งทันที
+  let drift1 = plan([mk('M1', 20, 17)], fullBefore(10, 10));
+  assert.strictEqual(drift1.quotaChanges.length, 1);
+  assert.strictEqual(drift1.quotaChanges[0].milestone, 17 * G, 'เกณฑ์ต้องเป็น 17 GB (ไม่ใช่ 19.1 จากยอดปัจจุบัน)');
+  assert.strictEqual(drift1.transitions.length, 1, '17/20 ถึงเกณฑ์ 17 -> ต้องแจ้ง near ในรอบเดียวกัน');
+  assert.strictEqual(drift1.transitions[0].level, 'near');
+  // 10/10 -> เติม +20 (quota 30) ; เห็นตอน 17/30 -> เกณฑ์ = 10 + 70%×20 = 24 GB -> ยังไม่แจ้ง
+  let drift2 = plan([mk('M1', 30, 17)], fullBefore(10, 10));
+  assert.strictEqual(drift2.quotaChanges[0].milestone, 24 * G, 'เกณฑ์ต้องเป็น 24 GB');
+  assert.strictEqual(drift2.transitions.length, 0, '17 < 24 -> เงียบ');
+  // ใช้ไม่หมด: 9/10 -> เติม +20 (quota 30) -> 9 + 70%×21 = 23.7 GB
+  let drift3 = plan([mk('M1', 30, 12)], { version: 2, month: monthKey(), items: {
+    M1: { label: 'M1', level: 'near', quota_bytes: 10 * G, used_bytes: 9 * G, milestone_bytes: 10 * G, fired_warn: true, fired_full: false },
+  } });
+  assert.strictEqual(drift3.quotaChanges[0].milestone, Math.floor(23.7 * G), '9 + 70%×21 = 23.7 GB');
+  // 7/10 -> เติม +10 -> 7 + 70%×13 = 16.1 GB ; 8/10 -> เติม +5 -> 8 + 70%×7 = 12.9 GB
+  let drift4 = plan([mk('M1', 20, 10)], { version: 2, month: monthKey(), items: {
+    M1: { label: 'M1', level: 'near', quota_bytes: 10 * G, used_bytes: 7 * G, milestone_bytes: 10 * G, fired_warn: true, fired_full: false },
+  } });
+  assert.strictEqual(drift4.quotaChanges[0].milestone, Math.floor(16.1 * G), '7 + 70%×13 = 16.1 GB');
+  let drift5 = plan([mk('M1', 15, 10)], { version: 2, month: monthKey(), items: {
+    M1: { label: 'M1', level: 'near', quota_bytes: 10 * G, used_bytes: 8 * G, milestone_bytes: 10 * G, fired_warn: true, fired_full: false },
+  } });
+  assert.strictEqual(drift5.quotaChanges[0].milestone, Math.floor(12.9 * G), '8 + 70%×7 = 12.9 GB');
 
   // เต็ม 15 GB -> แจ้ง full ครั้งเดียว
   let s4 = plan([mk('M1', 15, 15)], s3.next);
@@ -1426,9 +1470,9 @@ async function check() {
     if (quotaChanges.length) {
       console.log(`   ตรวจพบการเปลี่ยนโควตา ${quotaChanges.length} รายการ${cfg.notifyQuotaChange ? ' (จะแสดงในข้อความ)' : ' (ไม่แสดง — NOTIFY_QUOTA_CHANGE=1 เพื่อเปิด)'}`);
     }
-    if (transitions.length) {
+    if (transitions.length || (cfg.notifyQuotaChange && quotaChanges.length)) {
       console.log('\n── ข้อความที่จะส่ง ─────────────────────────────');
-      console.log(buildMessage(transitions));
+      console.log(buildMessage(transitions, new Date(), quotaChanges));
     }
   }
 
